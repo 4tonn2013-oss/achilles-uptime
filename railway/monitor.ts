@@ -17,8 +17,8 @@
 // GET /health - для второго монитора (GitHub Actions, uptime.yml): 200, если
 // проверки идут и Telegram принимает сообщения, иначе 503. Секретов не отдаёт.
 //
-// Переменные: TG_BOT_TOKEN, TG_CHAT_ID (обязательные); HELLO_DATE=ГГГГ-ММ-ДД -
-// прислать в этот день сообщение о запуске (проверка, что связь есть).
+// Переменные: TG_BOT_TOKEN, TG_CHAT_ID (обязательные); HELLO_UNTIL=ГГГГ-ММ-ДД -
+// по этот день включительно при старте приходит сообщение о запуске (проверка связи).
 
 export type Target = {
   key: string;
@@ -362,7 +362,7 @@ async function main(): Promise<void> {
   if (!io.token || !io.chat) console.log('не заданы TG_BOT_TOKEN или TG_CHAT_ID: сообщения не уйдут, /health отвечает 503');
 
   const monitor = new Monitor(io);
-  if (Bun.env.HELLO_DATE === today(io.now())) {
+  if ((Bun.env.HELLO_UNTIL ?? '') >= today(io.now())) {
     monitor.say(`🟢 Внешний монитор Achilles запущен\n\nРаз в минуту проверяю:\n${TARGETS.map((t) => `- ${t.name}`).join('\n')}\n\nНапишу, если что-то из этого перестанет работать.`);
   }
 
