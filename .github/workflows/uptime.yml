@@ -1,5 +1,10 @@
 name: uptime
 
+# Второй монитор. Основной работает на Railway раз в минуту (railway/monitor.ts).
+# Расписание GitHub неточное: вместо 5 минут бывает и 10 часов, поэтому здесь
+# главное - заметить, что встал сам основной монитор. Сайт проверяем, только
+# пока основной молчит: иначе владелец получал бы каждую тревогу дважды.
+# MONITOR_URL - переменная репозитория (не секрет), адрес /health на Railway.
 on:
   schedule:
     - cron: '*/5 * * * *'
@@ -30,8 +35,9 @@ jobs:
           key: uptime-state-current
           restore-keys: uptime-state-
 
-      - name: Check site, scheduler and alert
+      - name: Check the main monitor, then the site
         env:
+          MONITOR_URL: ${{ vars.MONITOR_URL }}
           TG_TOKEN: ${{ secrets.UPTIME_TG_BOT_TOKEN }}
           TG_CHAT: ${{ secrets.UPTIME_TG_CHAT_ID }}
           TEST_ALERT: ${{ inputs.test_alert }}
@@ -43,7 +49,7 @@ jobs:
           }
 
           if [ "$TEST_ALERT" = "true" ]; then
-            send "🔔 Тестовый алерт: мониторинг Achilles работает. Каждые 5 минут проверяются сайт и планировщик (синк, ОКК, отчёты)."
+            send "🔔 Тестовый алерт: запасной монитор Achilles (GitHub) может писать в этот чат."
           fi
 
           # check <имя-состояния> <url> <что сломано> <что проверить>
@@ -65,7 +71,7 @@ jobs:
             if [ "$ok" = "1" ]; then
               if [ "$prev" = "down" ]; then
                 since=$(cat "state/${name}_down_since" 2>/dev/null || echo "$now")
-                send "✅ ${what}: снова в порядке (сбой ~$(( (now - since) / 60 )) мин)."
+                send "✅ Отбой. Было: «${what}», около $(( (now - since) / 60 )) мин."
               fi
               echo up > "state/${name}_status"
               rm -f "state/${name}_down_since"
@@ -88,6 +94,19 @@ jobs:
           [ -f state/down_since ] && mv state/down_since state/site_down_since
           [ -f state/last_alert ] && mv state/last_alert state/site_last_alert
 
+          monitor_dead=0
+          if [ -n "$MONITOR_URL" ]; then
+            check monitor "$MONITOR_URL" \
+              "Внешний монитор Achilles не работает" "О сбоях сервиса сейчас никто не сообщит вовремя. Проверьте сервис uptime-monitor в Railway."
+            if [ "$(cat state/monitor_status)" = "up" ]; then
+              # Основной работает и сам напишет о сбоях. Старые отметки убираем,
+              # чтобы позже не прислать отбой по давно закрытому сбою.
+              rm -f state/site_* state/scheduler_*
+              exit 0
+            fi
+            monitor_dead=1
+          fi
+
           check site https://analytics.achilles.bz/login \
             "Achilles недоступен" "Проверьте сервер и баланс Selectel."
 
@@ -98,6 +117,10 @@ jobs:
             check scheduler https://analytics.achilles.bz/api/health/scheduler \
               "Планировщик Achilles стоит" "Синк amoCRM, ОКК и отчёты не идут. Проверьте cron (schedule:run) на сервере."
           fi
+
+          # Красный запуск GitHub присылает владельцу письмом: второй канал на
+          # случай, когда не работает сам бот.
+          [ "$monitor_dead" = "0" ]
 
       - name: Save state
         if: always()
