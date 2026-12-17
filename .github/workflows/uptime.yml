@@ -1,5 +1,10 @@
 name: uptime
 
+# Второй монитор. Основной работает на Railway раз в минуту (railway/monitor.ts).
+# Расписание GitHub неточное: вместо 5 минут бывает раз в 4-12 часов и реже, здесь
+# главное - заметить, что встал сам основной монитор. Сайт проверяем, только
+# пока основной молчит: иначе владелец получал бы каждую тревогу дважды.
+# MONITOR_URL - переменная репозитория (не секрет), адрес /health на Railway.
 on:
   schedule:
     - cron: '*/5 * * * *'
@@ -10,7 +15,7 @@ on:
         type: boolean
         default: false
 
-# actions: write - чтобы раз в сутки продлевать себе жизнь (см. шаг Keepalive).
+# actions: write - чтобы продлевать себе жизнь (см. шаг Keepalive).
 permissions:
   contents: read
   actions: write
@@ -30,20 +35,26 @@ jobs:
           key: uptime-state-current
           restore-keys: uptime-state-
 
-      - name: Check site, scheduler and alert
+      - name: Check the main monitor, then the site
         env:
+          MONITOR_URL: ${{ vars.MONITOR_URL }}
           TG_TOKEN: ${{ secrets.UPTIME_TG_BOT_TOKEN }}
           TG_CHAT: ${{ secrets.UPTIME_TG_CHAT_ID }}
           TEST_ALERT: ${{ inputs.test_alert }}
         run: |
           mkdir -p state
+          # Текст пишем и в лог: если бот не работает, причину видно там, а
+          # красный запуск GitHub присылает владельцу письмом.
+          failed=0
           send() {
-            curl -s -m 15 "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
-              -d chat_id="${TG_CHAT}" --data-urlencode text="$1" >/dev/null || true
+            echo "$1"
+            curl -sf -m 15 "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+              -d chat_id="${TG_CHAT}" --data-urlencode text="$1" >/dev/null \
+              || { failed=1; echo "::error::Telegram не принял сообщение: $1"; }
           }
 
           if [ "$TEST_ALERT" = "true" ]; then
-            send "🔔 Тестовый алерт: мониторинг Achilles работает. Каждые 5 минут проверяются сайт и планировщик (синк, ОКК, отчёты)."
+            send "🔔 Тестовый алерт: запасной монитор Achilles (GitHub) может писать в этот чат."
           fi
 
           # check <имя-состояния> <url> <что сломано> <что проверить>
@@ -57,15 +68,18 @@ jobs:
 
             ok=0; code=000
             for i in 1 2 3; do
-              code=$(curl -s -o /dev/null -w '%{http_code}' -m 20 "$url" || echo 000)
+              code=$(curl -s -o /dev/null -w '%{http_code}' -m 20 "$url") || code=000
               if [ "$code" = "200" ]; then ok=1; break; fi
               sleep 10
             done
+            answer="отвечает HTTP $code"
+            [ "$code" != "000" ] || answer="не отвечает"
 
             if [ "$ok" = "1" ]; then
               if [ "$prev" = "down" ]; then
                 since=$(cat "state/${name}_down_since" 2>/dev/null || echo "$now")
-                send "✅ ${what}: снова в порядке (сбой ~$(( (now - since) / 60 )) мин)."
+                # Между запусками проходят часы: длительность сбоя здесь неизвестна.
+                send "✅ Отбой. Было: «${what}», заметили $(TZ=Asia/Tbilisi date -d "@$since" '+%d.%m в %H:%M') (Тбилиси). Когда восстановилось, неизвестно."
               fi
               echo up > "state/${name}_status"
               rm -f "state/${name}_down_since"
@@ -73,7 +87,7 @@ jobs:
               if [ "$prev" != "down" ]; then
                 echo "$now" > "state/${name}_down_since"
                 echo "$now" > "state/${name}_last_alert"
-                send "🔴 ${what}! $url отвечает HTTP $code. ${hint}"
+                send "🔴 ${what}! $url ${answer}. ${hint}"
               elif [ $(( now - last_alert )) -gt 1800 ]; then
                 since=$(cat "state/${name}_down_since" 2>/dev/null || echo "$now")
                 echo "$now" > "state/${name}_last_alert"
@@ -88,6 +102,19 @@ jobs:
           [ -f state/down_since ] && mv state/down_since state/site_down_since
           [ -f state/last_alert ] && mv state/last_alert state/site_last_alert
 
+          monitor_dead=0
+          if [ -n "$MONITOR_URL" ]; then
+            check monitor "$MONITOR_URL" \
+              "Внешний монитор Achilles не работает" "О сбоях сервиса сейчас никто не сообщит вовремя. Проверьте сервис uptime-monitor в Railway."
+            if [ "$(cat state/monitor_status)" = "up" ]; then
+              # Основной работает и сам напишет о сбоях. Старые отметки убираем,
+              # чтобы позже не прислать отбой по давно закрытому сбою.
+              rm -f state/site_* state/scheduler_*
+              exit "$failed"
+            fi
+            monitor_dead=1
+          fi
+
           check site https://analytics.achilles.bz/login \
             "Achilles недоступен" "Проверьте сервер и баланс Selectel."
 
@@ -99,24 +126,22 @@ jobs:
               "Планировщик Achilles стоит" "Синк amoCRM, ОКК и отчёты не идут. Проверьте cron (schedule:run) на сервере."
           fi
 
+          [ "$monitor_dead" = "0" ] && [ "$failed" = "0" ]
+
       - name: Save state
         if: always()
         uses: actions/cache/save@v4
         with:
           path: state
-          key: uptime-state-${{ github.run_id }}
+          key: uptime-state-${{ github.run_id }}-${{ github.run_attempt }}
 
       # GitHub выключает расписание после 60 дней без коммитов в репозитории
-      # (так монитор и простоял с сентября). Раз в сутки (и при ручном запуске)
-      # «включаем» workflow заново через API - это сбрасывает счётчик
-      # неактивности без коммитов.
+      # (так монитор и простоял с сентября). При каждом запуске «включаем»
+      # workflow заново через API - это сбрасывает счётчик неактивности без
+      # коммитов. Раньше делали это раз в сутки в окне 10 минут, но запуски
+      # редкие и попадали в него раз в две-три недели.
       - name: Keepalive
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "$(date -u +%H%M)" \< "0010" ]; then
-            gh api -X PUT "repos/${{ github.repository }}/actions/workflows/uptime.yml/enable" && echo "keepalive: ok"
-          else
-            echo "keepalive: не сейчас (раз в сутки около 00:00 UTC)"
-          fi
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/uptime.yml/enable" && echo "keepalive ok"
