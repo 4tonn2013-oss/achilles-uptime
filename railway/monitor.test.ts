@@ -31,7 +31,8 @@ class World {
       }
       const target = TARGETS.find((t) => t.url === url);
       if (!target) return new Response(null, { status: 204 });
-      return (this.page[target.key] ?? (() => new Response('<title>Achilles</title>')))();
+      const alive = () => new Response('<title>Achilles</title>', { status: target.expect ?? 200 });
+      return (this.page[target.key] ?? alive)();
     },
   });
   async minutes(n: number) {
@@ -66,12 +67,12 @@ describe('тревога', () => {
   });
 
   test('выключен сервер: одно сообщение на кабинет и сайт, с подсказкой про Selectel, без фоновых задач', async () => {
-    w.page.cabinet = silent; w.page.scheduler = silent; w.page.site = silent;
-    await w.minutes(10);
+    w.page = { cabinet: silent, scheduler: silent, db: silent, site: silent };
+    await w.minutes(20);
     expect(w.sent).toHaveLength(1);
     expect(w.sent[0]).toContain('Кабинет Achilles: не отвечает за 20 секунд');
     expect(w.sent[0]).toContain('Сайт ai.achilles.bz');
-    expect(w.sent[0]).not.toContain('Фоновые задачи');
+    expect(w.sent[0]).not.toMatch(/Фоновые задачи|База данных/);
     expect(w.sent[0].match(/my\.selectel\.ru/g)).toHaveLength(1);
   });
 
@@ -95,9 +96,38 @@ describe('тревога', () => {
     expect(w.sent[0]).toContain('открывается не та страница');
   });
 
-  test('стоят фоновые задачи: тревога на седьмой минуте, кабинет при этом в порядке', async () => {
+  test('упала база: страница входа открывается, а тревога приходит, без совета про Selectel', async () => {
+    w.page.db = status(500);
+    await w.minutes(3);
+    expect(w.sent).toHaveLength(1);
+    expect(w.sent[0]).toContain('База данных Achilles: отвечает ошибкой 500');
+    expect(w.sent[0]).not.toContain('Selectel');
+  });
+
+  test('совет про Selectel: нет, если висит только адрес фоновых задач, сертификат или круг перенаправлений', async () => {
+    w.page.scheduler = silent;
+    await w.minutes(10);
+    w.page.cabinet = () => { throw Object.assign(new Error('x'), { code: 'CERT_HAS_EXPIRED' }); };
+    await w.minutes(3);
+    w.page.site = () => { throw Object.assign(new Error('x'), { code: 'TooManyRedirects' }); };
+    await w.minutes(3);
+    expect(w.sent).toHaveLength(3);
+    expect(w.sent.join('\n')).not.toContain('Selectel');
+    expect(w.sent[2]).toContain('страница перенаправляет по кругу');
+  });
+
+  test('сначала ошибка 502, потом сервер замолчал: совет приходит в напоминании', async () => {
+    w.page.cabinet = status(502);
+    await w.minutes(5);
+    w.page.cabinet = silent;
+    await w.minutes(60);
+    expect(w.sent[0]).not.toContain('Selectel');
+    expect(w.sent[1]).toContain('my.selectel.ru');
+  });
+
+  test('стоят фоновые задачи: тревога на десятой минуте, кабинет при этом в порядке', async () => {
     w.page.scheduler = status(503);
-    await w.minutes(6);
+    await w.minutes(9);
     expect(w.sent).toEqual([]);
     await w.minutes(1);
     expect(w.sent[0]).toContain('Фоновые задачи Achilles: отвечает ошибкой 503');
@@ -137,12 +167,44 @@ describe('напоминание и отбой', () => {
     expect(w.sent).toHaveLength(1);
   });
 
-  test('второй сбой после отбоя даёт новую тревогу', async () => {
+  test('сервер включили, он сразу перезагрузился: ложной тревоги по фоновым задачам нет', async () => {
+    for (const off of [35, 4]) {
+      w.page = { cabinet: silent, site: silent };
+      await w.minutes(off);
+      w.page = { scheduler: status(503) };
+      await w.minutes(6);
+    }
+    w.page = {};
+    await w.minutes(60);
+    expect(w.sent.join('\n')).not.toContain('Фоновые задачи');
+  });
+
+  test('сервер отвечает через раз: сутки без потока сообщений', async () => {
+    let n = 0;
+    w.page.cabinet = () => (n++ % 5 < 3 ? new Response('', { status: 502 }) : new Response('Achilles'));
+    await w.minutes(24 * 60);
+    const count = (head: string) => w.sent.filter((m) => m.startsWith(head)).length;
+    expect(count('🔴 Сбой\n')).toBe(2);
+    expect(count('✅')).toBe(1);
+    expect(w.sent.length).toBeLessThan(30);
+  });
+
+  test('повтор в течение часа: отбой только после 30 минут без ошибок, с верным временем', async () => {
+    w.page.cabinet = silent; await w.minutes(4);
+    w.page = {}; await w.minutes(10);
+    w.page.cabinet = silent; await w.minutes(4); // 09:24-09:27
+    w.page = {}; await w.minutes(29);
+    expect(w.sent).toHaveLength(3);
+    await w.minutes(1);
+    expect(w.sent[3]).toContain('с 09:24 до 09:28');
+  });
+
+  test('второй сбой через день даёт новую тревогу и быстрый отбой', async () => {
     for (let i = 0; i < 2; i++) {
       w.page.cabinet = silent;
       await w.minutes(4);
       w.page = {};
-      await w.minutes(4);
+      await w.minutes(120);
     }
     expect(w.sent.map((t) => t.split('\n')[0])).toEqual(['🔴 Сбой', '✅ Восстановлено', '🔴 Сбой', '✅ Восстановлено']);
   });
@@ -170,6 +232,29 @@ describe('сам монитор', () => {
     await w.minutes(3);
     expect(w.sent.map((t) => t.split('\n')[0])).toEqual(['🔴 Сбой', '✅ Восстановлено']);
     expect(w.monitor.health().ok).toBe(true);
+  });
+
+  test('Telegram молчит 12 часов посреди сбоя: потом приходят тревога и одно свежее напоминание', async () => {
+    w.telegram = () => new Response('', { status: 502 });
+    w.page.cabinet = silent;
+    await w.minutes(12 * 60);
+    w.telegram = () => Response.json({ ok: true });
+    await w.minutes(1);
+    expect(w.sent).toHaveLength(2);
+    expect(w.sent[1]).toContain('уже 11 ч 2 мин');
+  });
+
+  test('Telegram принимает, но ответ теряется: копии не каждую минуту, а дальше всё доходит', async () => {
+    let copies = 0;
+    w.telegram = () => { copies++; throw Object.assign(new Error('timeout'), { name: 'TimeoutError' }); };
+    w.page.cabinet = silent;
+    await w.minutes(32);
+    const sends = w.calls.filter((u) => u.endsWith('/sendMessage')).length;
+    expect(copies).toBeGreaterThan(0);
+    expect(sends).toBeLessThanOrEqual(8);
+    w.telegram = () => Response.json({ ok: true });
+    await w.minutes(6);
+    expect(w.sent).toHaveLength(1);
   });
 
   test('отозванный токен виден в /health в пределах часа, без всякого сбоя', async () => {
@@ -216,6 +301,7 @@ describe('тексты', () => {
     expect(networkFailure({ name: 'TimeoutError' }).text).toBe('не отвечает за 20 секунд');
     expect(networkFailure({ code: 'CERT_HAS_EXPIRED' }).text).toBe('ошибка сертификата сайта');
     expect(networkFailure({ code: 'ConnectionRefused' }).text).toBe('соединение не устанавливается');
+    expect(networkFailure({ code: 'TooManyRedirects' }).kind).toBe('http');
     expect(networkFailure(undefined).text).toBe('соединение не устанавливается');
   });
 });

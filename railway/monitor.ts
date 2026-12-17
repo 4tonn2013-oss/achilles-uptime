@@ -1,7 +1,7 @@
 // Внешний монитор Achilles (Railway Function, Bun, один файл).
 //
 // Зачем: 17.12.2026 сервер был выключен 39 минут, и никто не узнал. Расписание
-// GitHub Actions вместо «раз в 5 минут» срабатывает раз в 4-10 часов, поэтому
+// GitHub Actions вместо «раз в 5 минут» срабатывает раз в 4-12 часов, поэтому
 // основной монитор живёт здесь: вне GitHub и вне сервера, за которым следит.
 //
 // Что делает: раз в минуту открывает страницы из TARGETS. Несколько неудач -
@@ -11,7 +11,8 @@
 // Сервис работает постоянно, а не по расписанию Railway: расписание там не чаще
 // раза в 5 минут и без точности до минуты, а счёт неудач и время начала сбоя
 // пришлось бы хранить снаружи. Здесь они в памяти; после перезапуска посреди
-// сбоя придёт повторная тревога, это лучше, чем тишина.
+// сбоя придёт повторная тревога, это лучше, чем тишина. Если же сбой закончится
+// сразу после перезапуска, отбой не придёт.
 //
 // GET /health - для второго монитора (GitHub Actions, uptime.yml): 200, если
 // проверки идут и Telegram принимает сообщения, иначе 503. Секретов не отдаёт.
@@ -25,6 +26,9 @@ export type Target = {
   url: string;
   /** Текст, который есть на исправной странице: пустая страница с кодом 200 - тоже сбой. */
   contains?: string;
+  /** Какой код ответа считать исправным (по умолчанию 200). */
+  expect?: number;
+  headers?: Record<string, string>;
   /** Сколько неудач (проверка раз в минуту, успех снимает одну) до тревоги. */
   alertAfter: number;
   /** Не проверять, пока лежит эта цель: причина уже известна. */
@@ -42,12 +46,24 @@ export const TARGETS: Target[] = [
     hint: 'Клиенты не могут войти.',
   },
   {
+    // Страница входа базу не читает и открывается даже без неё. Этот запрос
+    // ищет в базе заведомо несуществующий ключ: база жива - 401, нет - 500.
+    key: 'db',
+    name: 'База данных Achilles',
+    url: 'https://analytics.achilles.bz/api/manager/project',
+    headers: { accept: 'application/json', UUID: '00000000-0000-4000-8000-000000000000' },
+    expect: 401,
+    alertAfter: 3,
+    needs: 'cabinet',
+    hint: 'Страница входа открывается, но клиенты не могут войти и видеть отчёты.',
+  },
+  {
     key: 'scheduler',
     name: 'Фоновые задачи Achilles',
     url: 'https://analytics.achilles.bz/api/health/scheduler',
     // Отметка обновляется раз в 5 минут. Сразу после включения сервера она ещё
     // старая, поэтому ждём дольше одного её обновления.
-    alertAfter: 7,
+    alertAfter: 10,
     needs: 'cabinet',
     hint: 'Кабинет открывается, но данные из CRM не обновляются, звонки не оцениваются. Проверить на сервере cron (schedule:run).',
   },
@@ -65,6 +81,12 @@ export const MINUTE = 60_000;
 export const REMIND_EVERY = 60 * MINUTE;
 /** Сколько успешных проверок подряд нужно для отбоя. */
 export const OK_TO_CLOSE = 2;
+/**
+ * То же, если сбой повторился в течение часа после отбоя. Сервер, который
+ * отвечает через раз, иначе присылал бы «сбой» и «восстановлено» по кругу,
+ * до сотен сообщений в день.
+ */
+export const OK_TO_CLOSE_AGAIN = 30;
 /** Проверки встали, если полный круг не заканчивался столько времени. */
 export const STALE_AFTER = 10 * MINUTE;
 const CHECK_TIMEOUT = 20_000;
@@ -75,8 +97,13 @@ const ZONE = '\n\nВремя Тбилиси.';
 export type Failure = { kind: 'network' | 'http' | 'content'; text: string };
 export type Result = { ok: true } | ({ ok: false } & Failure);
 
-type State = { fails: number; oks: number; downSince: number | null; alerted: boolean; lastAlert: number };
-const fresh = (): State => ({ fails: 0, oks: 0, downSince: null, alerted: false, lastAlert: 0 });
+type State = {
+  fails: number; oks: number; downSince: number | null; alerted: boolean; lastAlert: number;
+  closedAt: number; closeAfter: number;
+};
+const fresh = (closedAt = -Infinity): State => ({
+  fails: 0, oks: 0, downSince: null, alerted: false, lastAlert: 0, closedAt, closeAfter: OK_TO_CLOSE,
+});
 
 export type Io = {
   now: () => number;
@@ -112,10 +139,19 @@ export function networkFailure(e: unknown): Failure {
   const err = e as { name?: string; code?: string; message?: string };
   const raw = `${err?.name ?? ''} ${err?.code ?? ''} ${err?.message ?? ''}`;
   if (/CERT|SSL|TLS/i.test(raw)) return { kind: 'network', text: 'ошибка сертификата сайта' };
+  if (/Redirect/i.test(raw)) return { kind: 'http', text: 'страница перенаправляет по кругу' };
   if (/Timeout|timed out|ETIMEDOUT/i.test(raw)) return { kind: 'network', text: 'не отвечает за 20 секунд' };
   if (/ENOTFOUND|EAI_AGAIN|getaddrinfo|DNS/i.test(raw)) return { kind: 'network', text: 'адрес сайта не находится (DNS)' };
   return { kind: 'network', text: 'соединение не устанавливается' };
 }
+
+/**
+ * Похоже ли на выключенный сервер. Сертификат и DNS - нет. «Соединение не
+ * устанавливается» - да: Bun так пишет и про выключенный сервер тоже.
+ */
+const looksOff = (t: Target, r: Failure) => !t.needs && r.kind === 'network' && !/сертификат|DNS/.test(r.text);
+const ADVICE = '\n\nПохоже, сервер выключен или перегружен. Проверьте его состояние и баланс в Selectel: my.selectel.ru';
+const REMINDER = '🔴 Сбой продолжается';
 
 export class Monitor {
   readonly states = new Map<string, State>();
@@ -124,6 +160,8 @@ export class Monitor {
   lastRound = 0;
   telegramOk = false;
   private lastPing = 0;
+  private noAnswer = 0;
+  private holdUntil = 0;
 
   constructor(private io: Io, private targets: Target[] = TARGETS) {
     for (const t of targets) this.states.set(t.key, fresh());
@@ -133,10 +171,10 @@ export class Monitor {
     try {
       const res = await this.io.fetch(target.url, {
         signal: AbortSignal.timeout(CHECK_TIMEOUT),
-        headers: { 'user-agent': 'achilles-monitor', 'cache-control': 'no-cache' },
+        headers: { 'user-agent': 'achilles-monitor', 'cache-control': 'no-cache', ...target.headers },
       });
       const body = await res.text();
-      if (res.status !== 200) return { ok: false, kind: 'http', text: `отвечает ошибкой ${res.status}` };
+      if (res.status !== (target.expect ?? 200)) return { ok: false, kind: 'http', text: res.status === 200 ? 'отвечает не то, что должна' : `отвечает ошибкой ${res.status}` };
       if (target.contains && !body.includes(target.contains)) {
         return { ok: false, kind: 'content', text: 'открывается не та страница' };
       }
@@ -183,12 +221,19 @@ export class Monitor {
     const down: string[] = [];
     const still: string[] = [];
     const up: string[] = [];
-    let serverSilent = false;
+    let downOff = false;
+    let stillOff = false;
 
     for (const t of this.targets) {
       const r = results.get(t.key);
       const s = this.states.get(t.key)!;
-      if (!r) continue; // цель, от которой зависим, лежит: счёт замирает
+      if (!r) {
+        // Цель, от которой зависим, не открылась. Если по ней уже тревога,
+        // счёт начинаем заново: после включения сервера отметка фоновых
+        // задач снова старая, и неудачи до выключения к ней не относятся.
+        if (this.states.get(t.needs!)?.alerted && !s.alerted) this.states.set(t.key, fresh(s.closedAt));
+        continue;
+      }
 
       if (r.ok) {
         s.oks++;
@@ -197,11 +242,11 @@ export class Monitor {
           // (две неудачи, успех, две неудачи) не дал бы тревоги никогда.
           s.fails = Math.max(0, s.fails - 1);
           if (s.fails === 0) s.downSince = null;
-        } else if (s.oks >= OK_TO_CLOSE) {
-          // Первая успешная проверка была OK_TO_CLOSE - 1 минут назад.
-          const end = now - (OK_TO_CLOSE - 1) * MINUTE;
+        } else if (s.oks >= s.closeAfter) {
+          // Первая успешная проверка была closeAfter - 1 минут назад.
+          const end = now - (s.closeAfter - 1) * MINUTE;
           up.push(`${t.name}: снова работает. Сбой длился ${duration(end - s.downSince!)}, с ${clock(s.downSince!, now)} до ${clock(end, now)}.`);
-          this.states.set(t.key, fresh());
+          this.states.set(t.key, fresh(now));
         }
         continue;
       }
@@ -212,22 +257,24 @@ export class Monitor {
       if (!s.alerted && s.fails >= t.alertAfter) {
         s.alerted = true;
         s.lastAlert = now;
+        s.closeAfter = now - s.closedAt < REMIND_EVERY ? OK_TO_CLOSE_AGAIN : OK_TO_CLOSE;
         down.push(`${t.name}: ${r.text}, с ${clock(s.downSince, now)}. ${t.hint}`);
-        serverSilent ||= r.kind === 'network' && !/сертификат/.test(r.text);
+        downOff ||= looksOff(t, r);
       } else if (s.alerted && now - s.lastAlert >= REMIND_EVERY) {
         s.lastAlert = now;
         still.push(`${t.name}: ${r.text}, уже ${duration(now - s.downSince)}.`);
+        stillOff ||= looksOff(t, r);
       }
       this.io.log(`${t.key}: ${r.text} (счёт ${s.fails} из ${t.alertAfter})`);
     }
 
-    if (down.length) {
-      const advice = serverSilent
-        ? '\n\nСервер не отвечает совсем. Сначала проверьте баланс и состояние сервера в Selectel: my.selectel.ru'
-        : '';
-      this.say(`🔴 Сбой\n\n${down.join('\n\n')}${advice}${ZONE}`);
+    if (down.length) this.say(`🔴 Сбой\n\n${down.join('\n\n')}${downOff ? ADVICE : ''}${ZONE}`);
+    if (still.length) {
+      // Пока Telegram недоступен, в очереди держим только последнее напоминание.
+      const old = this.queue.findIndex((m) => m.startsWith(REMINDER));
+      if (old >= 0) this.queue.splice(old, 1);
+      this.say(`${REMINDER}\n\n${still.join('\n\n')}${stillOff ? ADVICE : ''}`);
     }
-    if (still.length) this.say(`🔴 Сбой продолжается\n\n${still.join('\n\n')}`);
     if (up.length) this.say(`✅ Восстановлено\n\n${up.join('\n\n')}${ZONE}`);
   }
 
@@ -256,17 +303,20 @@ export class Monitor {
 
   /**
    * Раз в час, а при неудаче каждый круг, проверяем, что бот может писать
-   * владельцу. Иначе отозванный токен заметили бы только в день сбоя.
+   * владельцу: «печатает...» на пару секунд. Иначе отозванный токен или
+   * заблокированного бота заметили бы только в день сбоя. getChat не подходит:
+   * он отвечает успехом и тогда, когда бот заблокирован.
    */
   private async ping(): Promise<void> {
     const now = this.io.now();
     if (this.telegramOk && now - this.lastPing < REMIND_EVERY) return;
-    this.telegramOk = (await this.telegram('getChat', { chat_id: this.io.chat })).ok;
+    this.telegramOk = (await this.telegram('sendChatAction', { chat_id: this.io.chat, action: 'typing' })).ok;
     this.lastPing = now;
   }
 
   /** Отправить очередь по порядку; при неудаче остаток ждёт следующего круга. */
   async flush(): Promise<void> {
+    if (this.io.now() < this.holdUntil) return;
     while (this.queue.length) {
       const sent = await this.telegram('sendMessage', {
         chat_id: this.io.chat,
@@ -275,9 +325,13 @@ export class Monitor {
       });
       if (!sent.ok) {
         this.telegramOk = false;
+        // Нет ответа - сообщение могло и дойти. Один повтор сразу, дальше раз
+        // в 5 минут: лишняя копия лучше потерянной тревоги, но не каждую минуту.
+        if (sent.status === 0 && ++this.noAnswer > 1) this.holdUntil = this.io.now() + 5 * MINUTE;
         return;
       }
       this.telegramOk = true;
+      this.noAnswer = 0;
       this.queue.shift();
     }
   }
